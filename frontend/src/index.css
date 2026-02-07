@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+:root {
+  --color-safe: #00ff88;
+  --color-danger: #ff3366;
+  --color-warning: #ffaa00;
+  --color-brand: #5b6ef1;
+  --bg-primary: #050510;
+  --bg-card: #0a0a1a;
+}
+
+@keyframes fadeInUp {
+  from {
+    transform: translateY(10px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes pulse-glow {
+  0%, 100% {
+    box-shadow: 0 0 5px currentColor;
+  }
+  50% {
+    box-shadow: 0 0 20px currentColor;
+  }
+}
+
+@keyframes scanline {
+  0% {
+    transform: translateY(-100%);
+  }
+  100% {
+    transform: translateY(100%);
+  }
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #1a1a2e #050510;
+}
+
+body {
+  margin: 0;
+  background: var(--bg-primary);
+  font-family: 'Outfit', sans-serif;
+  color: #ffffff;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-mono {
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.animate-fade-in-up {
+  animation: fadeInUp 0.3s ease-out;
+}
+
+.animate-pulse-glow {
+  animation: pulse-glow 2s ease-in-out infinite;
+}
