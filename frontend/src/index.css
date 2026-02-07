@@ -7,6 +7,10 @@
   --color-brand: #5b6ef1;
   --bg-primary: #050510;
   --bg-card: #0a0a1a;
+  --color-stage-real: #00ff88;
+  --color-stage-monitor: #5b6ef1;
+  --color-stage-challenge: #ffaa00;
+  --color-stage-shadow: #ff3366;
 }
 
 @keyframes fadeInUp {

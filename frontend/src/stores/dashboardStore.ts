@@ -5,11 +5,14 @@ export interface Stats {
   legit_requests: number
   shadow_requests: number
   attacks_diverted: number
+  challenge_requests?: number
+  by_stage?: { real: number; monitor: number; challenge: number; shadow: number }
 }
 
 export interface Signal {
   type: string
   detail: string
+  tier?: 'passive' | 'active' | 'definitive'
 }
 
 export interface LogEntry {
@@ -23,6 +26,16 @@ export interface LogEntry {
   threat_score: number
   signals: Signal[]
   user_agent: string
+  stage?: 'real' | 'monitor' | 'challenge' | 'shadow'
+}
+
+export interface SessionDetail {
+  session_id: string
+  score: number
+  stage: 'real' | 'monitor' | 'challenge' | 'shadow'
+  signals: Signal[]
+  page_loaded: boolean
+  api_calls: { path: string; time: string }[]
 }
 
 export interface ShadowSession {
@@ -36,11 +49,13 @@ interface DashboardState {
   stats: Stats
   logs: LogEntry[]
   shadowSessions: ShadowSession[]
+  sessionDetail: SessionDetail | null
   isConnected: boolean
   setStats: (s: Stats) => void
   addLog: (l: LogEntry) => void
   setLogs: (l: LogEntry[]) => void
   setShadowSessions: (s: ShadowSession[]) => void
+  setSessionDetail: (d: SessionDetail | null) => void
   setConnected: (c: boolean) => void
 }
 
@@ -48,6 +63,7 @@ export const useDashboardStore = create<DashboardState>((set) => ({
   stats: { total_requests: 0, legit_requests: 0, shadow_requests: 0, attacks_diverted: 0 },
   logs: [],
   shadowSessions: [],
+  sessionDetail: null,
   isConnected: false,
   setStats: (stats) => set({ stats }),
   addLog: (log) =>
@@ -56,5 +72,6 @@ export const useDashboardStore = create<DashboardState>((set) => ({
     })),
   setLogs: (logs) => set({ logs: logs.slice(0, 50) }),
   setShadowSessions: (shadowSessions) => set({ shadowSessions }),
+  setSessionDetail: (sessionDetail) => set({ sessionDetail }),
   setConnected: (isConnected) => set({ isConnected }),
 }))

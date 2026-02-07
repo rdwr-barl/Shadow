@@ -1,6 +1,13 @@
-import { useState, type FormEvent } from 'react'
+import { useState, useEffect, useRef, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Shield } from 'lucide-react'
+
+// Generate a simple fingerprint cookie
+function setFpCookie() {
+  if (document.cookie.includes('_fp=')) return
+  const fp = Math.random().toString(36).slice(2) + Date.now().toString(36)
+  document.cookie = `_fp=${fp}; path=/; SameSite=Lax; max-age=86400`
+}
 
 export function BankLogin() {
   const navigate = useNavigate()
@@ -9,16 +16,70 @@ export function BankLogin() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
+  // Honeypot field — hidden from humans, bots will fill it
+  const [honeypot, setHoneypot] = useState('')
+
+  // Human behavior tracking
+  const mountTime = useRef(Date.now())
+  const mouseMoves = useRef(0)
+  const keyPresses = useRef(0)
+  const clicks = useRef(0)
+  const hasScrolled = useRef(false)
+  const hasFocused = useRef(false)
+
+  useEffect(() => {
+    // Set fingerprint cookie
+    setFpCookie()
+
+    // Send page-load beacon so the proxy knows a real browser loaded the page
+    fetch('/api/page-beacon', { method: 'POST', credentials: 'include' }).catch(() => {})
+
+    // Track mouse movement
+    const onMouseMove = () => { mouseMoves.current++ }
+    const onKeyDown = () => { keyPresses.current++ }
+    const onClick = () => { clicks.current++ }
+    const onScroll = () => { hasScrolled.current = true }
+
+    document.addEventListener('mousemove', onMouseMove)
+    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('click', onClick)
+    window.addEventListener('scroll', onScroll)
+
+    return () => {
+      document.removeEventListener('mousemove', onMouseMove)
+      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('click', onClick)
+      window.removeEventListener('scroll', onScroll)
+    }
+  }, [])
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
     setError('')
     setLoading(true)
 
+    const timeOnPage = Date.now() - mountTime.current
+
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
+        credentials: 'include',
+        body: JSON.stringify({
+          username,
+          password,
+          // Honeypot — should be empty for humans
+          website: honeypot,
+          // Human behavior signals
+          _human_signals: {
+            mouse_moves: mouseMoves.current,
+            key_presses: keyPresses.current,
+            clicks: clicks.current,
+            has_scrolled: hasScrolled.current,
+            has_focused: hasFocused.current,
+            time_on_page_ms: timeOnPage,
+          },
+        }),
       })
       const data = await res.json()
 
@@ -59,6 +120,20 @@ export function BankLogin() {
           )}
 
           <form onSubmit={handleSubmit} className="space-y-5">
+            {/* Honeypot field — visually hidden, bots will auto-fill it */}
+            <div aria-hidden="true" style={{ position: 'absolute', left: '-9999px', top: '-9999px', opacity: 0, height: 0, overflow: 'hidden' }}>
+              <label htmlFor="website">Website</label>
+              <input
+                id="website"
+                name="website"
+                type="text"
+                tabIndex={-1}
+                autoComplete="off"
+                value={honeypot}
+                onChange={(e) => setHoneypot(e.target.value)}
+              />
+            </div>
+
             <div>
               <label htmlFor="username" className="block text-sm font-medium text-gray-700 mb-1">
                 Username
@@ -70,6 +145,7 @@ export function BankLogin() {
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
+                onFocus={() => { hasFocused.current = true }}
                 className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition text-gray-900 bg-white"
                 placeholder="Enter your username"
               />

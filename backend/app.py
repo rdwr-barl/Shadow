@@ -384,7 +384,7 @@ async def generate_shadow_profile(session_id: str) -> dict:
 request_logs: list[dict] = []
 MAX_LOGS = 500
 
-counters = {"total": 0, "legit": 0, "shadow": 0}
+counters = {"total": 0, "legit": 0, "shadow": 0, "by_stage": {"real": 0, "monitor": 0, "challenge": 0, "shadow": 0}}
 
 
 def add_log(entry: dict):
@@ -398,15 +398,97 @@ def add_log(entry: dict):
 # ---------------------------------------------------------------------------
 
 HONEYTOKENS = {"ssn_backup", "hidden_field", "debug_token", "_shadow_trap"}
-BOT_PATTERNS = re.compile(r"(python|curl|wget|scrapy|bot|spider)", re.IGNORECASE)
-INJECTION_PATTERNS = [r"\.\./", r"<script", r"DROP\s+TABLE", r"UNION\s+SELECT", r"'\s*OR\s*'1'\s*=\s*'1"]
+FORM_HONEYPOTS = {"website"}  # Hidden form fields — if filled, it's a bot
+
+# Automation frameworks only — developer tools (curl, postman, etc.) are NOT bots
+BOT_PATTERNS = re.compile(
+    r"(scrapy|bot|spider|headless|selenium|playwright|phantom|puppeteer)",
+    re.IGNORECASE,
+)
+# Developer tools — passive signal only (not suspicious alone)
+DEV_TOOL_PATTERNS = re.compile(
+    r"(python-requests|python-urllib|curl/|wget/|go-http|node-fetch|axios|postman|insomnia|httpie)",
+    re.IGNORECASE,
+)
+INJECTION_PATTERNS = [
+    r"\.\./", r"<script", r"DROP\s+TABLE", r"UNION\s+SELECT",
+    r"'\s*OR\s*'1'\s*=\s*'1", r";\s*--", r"<iframe", r"javascript:",
+]
+
+STAGE_THRESHOLDS = {"real": 0, "monitor": 25, "challenge": 50, "shadow": 75}
+SCORE_DECAY_PER_MINUTE = 2
+SCORE_MAX = 100
 
 
-async def score_request(request: Request, body_bytes: bytes) -> tuple[int, list[dict]]:
-    score = 0
-    signals: list[dict] = []
+# ---------------------------------------------------------------------------
+# Tiered Detection — Passive (max 15 total, only counted with active/definitive)
+# ---------------------------------------------------------------------------
 
-    # HoneyToken detection
+def detect_passive_signals(request: Request) -> list[tuple[int, dict]]:
+    """Return list of (points, signal_dict) for passive indicators."""
+    results = []
+    if not request.cookies:
+        results.append((5, {"type": "no_cookies", "tier": "passive", "detail": "Request has zero cookies"}))
+    if not request.cookies.get("_fp"):
+        results.append((5, {"type": "no_fp_cookie", "tier": "passive", "detail": "Missing _fp fingerprint cookie"}))
+    if request.method == "GET" and not request.headers.get("referer"):
+        results.append((3, {"type": "no_referer", "tier": "passive", "detail": "GET request without Referer header"}))
+    if request.method == "POST" and not request.headers.get("content-type"):
+        results.append((2, {"type": "no_content_type_post", "tier": "passive", "detail": "POST without Content-Type"}))
+    ua = request.headers.get("user-agent", "")
+    if DEV_TOOL_PATTERNS.search(ua):
+        results.append((3, {"type": "dev_tool_ua", "tier": "passive", "detail": f"Developer tool UA: {ua[:60]}"}))
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Tiered Detection — Active (20-30 pts each)
+# ---------------------------------------------------------------------------
+
+def detect_bot_ua(request: Request) -> tuple[int, dict | None]:
+    """Detect automation framework UAs (NOT developer tools)."""
+    ua = request.headers.get("user-agent", "")
+    if BOT_PATTERNS.search(ua):
+        return 25, {"type": "bot_ua", "tier": "active", "detail": f"Automation UA: {ua[:60]}"}
+    return 0, None
+
+
+async def detect_rate_limit(session_id: str) -> tuple[int, dict | None]:
+    """>20 requests in 10s window."""
+    rate_key = f"rate:{session_id}"
+    try:
+        count = await redis_store.incr(rate_key)
+        if count == 1:
+            await redis_store.expire(rate_key, 10)
+        if count > 20:
+            return 25, {"type": "rate_limit", "tier": "active", "detail": f"{count} requests in 10s window"}
+    except Exception:
+        pass
+    return 0, None
+
+
+def detect_injection(request: Request, body_bytes: bytes) -> tuple[int, dict | None]:
+    """Check URL + body for injection patterns."""
+    url_str = str(request.url)
+    body_str = ""
+    try:
+        if body_bytes:
+            body_str = body_bytes.decode("utf-8", errors="ignore")
+    except Exception:
+        pass
+    check_str = url_str + " " + body_str
+    for pattern in INJECTION_PATTERNS:
+        if re.search(pattern, check_str, re.IGNORECASE):
+            return 30, {"type": "injection", "tier": "active", "detail": f"Injection pattern matched: {pattern}"}
+    return 0, None
+
+
+# ---------------------------------------------------------------------------
+# Tiered Detection — Definitive (40-80 pts each)
+# ---------------------------------------------------------------------------
+
+def detect_honeytokens(request: Request, body_bytes: bytes) -> tuple[int, dict | None]:
+    """Check query params and body keys for honeytoken fields."""
     query_params = set(request.query_params.keys())
     body_keys: set[str] = set()
     try:
@@ -416,57 +498,192 @@ async def score_request(request: Request, body_bytes: bytes) -> tuple[int, list[
                 body_keys = set(body.keys())
     except Exception:
         pass
-
     honey_found = (query_params | body_keys) & HONEYTOKENS
     if honey_found:
-        score += 3
-        signals.append({"type": "honeypot", "detail": f"HoneyToken fields: {', '.join(honey_found)}"})
+        return 80, {"type": "honeytoken", "tier": "definitive", "detail": f"HoneyToken fields: {', '.join(honey_found)}"}
+    return 0, None
 
-    # Bot User-Agent
-    ua = request.headers.get("user-agent", "")
-    if BOT_PATTERNS.search(ua):
-        score += 2
-        signals.append({"type": "bot-ua", "detail": f"Suspicious UA: {ua[:60]}"})
 
-    # X-Attack-Mode header
-    if request.headers.get("x-attack-mode", "").lower() == "true":
-        score += 5
-        signals.append({"type": "attack-mode", "detail": "X-Attack-Mode header detected"})
-
-    # Rate limiting
-    client_ip = request.client.host if request.client else "unknown"
-    rate_key = f"rate:{client_ip}"
+def detect_form_honeypot(body_bytes: bytes) -> tuple[int, dict | None]:
+    """Check if hidden honeypot form fields were filled (bots auto-fill them)."""
     try:
-        count = await redis_store.incr(rate_key)
-        if count == 1:
-            await redis_store.expire(rate_key, 10)
-        if count > 20:
-            score += 2
-            signals.append({"type": "rate-limit", "detail": f"{count} requests in 10s window"})
+        if body_bytes:
+            body = json.loads(body_bytes)
+            if isinstance(body, dict):
+                for field in FORM_HONEYPOTS:
+                    value = body.get(field, "")
+                    if value and str(value).strip():
+                        return 50, {"type": "form_honeypot", "tier": "definitive", "detail": f"Honeypot field '{field}' was filled: {str(value)[:30]}"}
     except Exception:
         pass
+    return 0, None
 
-    # No cookies
-    if not request.cookies:
-        score += 1
-        signals.append({"type": "no-cookies", "detail": "Request has zero cookies"})
 
-    # Missing browser fingerprint (automation detection)
-    # Real browsers set _fp cookie via JS; automated browsers (navigator.webdriver=true) don't
-    if not request.cookies.get("_fp"):
-        score += 2
-        signals.append({"type": "no-fingerprint", "detail": "Missing browser fingerprint cookie (possible automation)"})
+def detect_attack_header(request: Request) -> tuple[int, dict | None]:
+    """X-Attack-Mode or X-Shadow-Test header."""
+    if request.headers.get("x-attack-mode", "").lower() == "true":
+        return 80, {"type": "attack_header", "tier": "definitive", "detail": "X-Attack-Mode header detected"}
+    if request.headers.get("x-shadow-test", "").lower() == "true":
+        return 80, {"type": "attack_header", "tier": "definitive", "detail": "X-Shadow-Test header detected"}
+    return 0, None
 
-    # Injection patterns
-    url_str = str(request.url)
-    for pattern in INJECTION_PATTERNS:
-        if re.search(pattern, url_str, re.IGNORECASE):
-            score += 3
-            signals.append({"type": "injection", "detail": f"Injection pattern in URL: {pattern}"})
-            break
 
-    return score, signals
+async def detect_sequential_scraping(session_id: str, path: str) -> tuple[int, dict | None]:
+    """3+ unique /api/bank/* endpoints in 5s — but only if no page was loaded first.
+    A real browser loading a dashboard page will naturally fetch multiple endpoints."""
+    if not path.startswith("/api/bank"):
+        return 0, None
+    # If the session loaded a page (beacon), parallel fetches are expected browser behavior
+    page_loaded = await redis_store.get(f"page_loaded:{session_id}")
+    if page_loaded:
+        return 0, None
+    key = f"session:api_calls:{session_id}"
+    now = time.time()
+    raw = await redis_store.get(key)
+    calls: list[list] = []
+    if raw:
+        try:
+            calls = json.loads(raw)
+        except Exception:
+            calls = []
+    # Prune entries older than 5s
+    calls = [c for c in calls if now - c[1] < 5]
+    # Add current
+    calls.append([path, now])
+    await redis_store.set(key, json.dumps(calls), ex=10)
+    unique_paths = set(c[0] for c in calls)
+    if len(unique_paths) >= 3:
+        return 40, {"type": "sequential_scraping", "tier": "definitive", "detail": f"{len(unique_paths)} unique endpoints in 5s: {', '.join(sorted(unique_paths))}"}
+    return 0, None
 
+
+async def detect_api_without_page(session_id: str) -> tuple[int, dict | None]:
+    """API call without prior page load."""
+    key = f"page_loaded:{session_id}"
+    loaded = await redis_store.get(key)
+    if not loaded:
+        return 45, {"type": "api_without_page", "tier": "definitive", "detail": "API call without prior page load"}
+    return 0, None
+
+
+# ---------------------------------------------------------------------------
+# Human Behavior Verification (negative points — reduces threat score)
+# ---------------------------------------------------------------------------
+
+def detect_human_signals(body_bytes: bytes) -> tuple[int, dict | None]:
+    """Check for human interaction signals sent by the frontend.
+    Returns NEGATIVE points (score reduction) if human behavior is detected."""
+    try:
+        if not body_bytes:
+            return 0, None
+        body = json.loads(body_bytes)
+        if not isinstance(body, dict):
+            return 0, None
+        signals = body.get("_human_signals")
+        if not isinstance(signals, dict):
+            return 0, None
+
+        mouse_moves = signals.get("mouse_moves", 0)
+        key_presses = signals.get("key_presses", 0)
+        clicks = signals.get("clicks", 0)
+        time_on_page = signals.get("time_on_page_ms", 0)
+        has_focused = signals.get("has_focused", False)
+
+        human_score = 0
+        details = []
+
+        # Mouse movement — humans move the mouse
+        if mouse_moves > 5:
+            human_score += 15
+            details.append(f"mouse:{mouse_moves}")
+
+        # Key presses — humans type
+        if key_presses > 3:
+            human_score += 15
+            details.append(f"keys:{key_presses}")
+
+        # Clicks — humans click things
+        if clicks > 1:
+            human_score += 5
+            details.append(f"clicks:{clicks}")
+
+        # Time on page — humans take at least a few seconds
+        if time_on_page > 2000:
+            human_score += 10
+            details.append(f"time:{time_on_page}ms")
+
+        # Focus event — humans focus input fields
+        if has_focused:
+            human_score += 5
+            details.append("focused")
+
+        if human_score > 0:
+            return -human_score, {"type": "human_signals", "tier": "verification", "detail": f"Human behavior detected: {', '.join(details)} (-{human_score}pts)"}
+    except Exception:
+        pass
+    return 0, None
+
+
+# ---------------------------------------------------------------------------
+# Session Score Manager
+# ---------------------------------------------------------------------------
+
+async def get_session_score(session_id: str) -> float:
+    """Read current score with time decay applied."""
+    raw_score = await redis_store.get(f"session:score:{session_id}")
+    raw_time = await redis_store.get(f"session:last_activity:{session_id}")
+    if raw_score is None:
+        return 0.0
+    score = float(raw_score)
+    if raw_time is not None:
+        elapsed = time.time() - float(raw_time)
+        minutes = elapsed / 60.0
+        score = max(0.0, score - minutes * SCORE_DECAY_PER_MINUTE)
+    return score
+
+
+async def add_to_score(session_id: str, points: int, signals: list[dict]) -> int:
+    """Add points to session score (with decay), clamp between 0 and SCORE_MAX. Returns new score."""
+    current = await get_session_score(session_id)
+    new_score = max(0, min(SCORE_MAX, current + points))
+    await redis_store.set(f"session:score:{session_id}", str(new_score), ex=3600)
+    await redis_store.set(f"session:last_activity:{session_id}", str(time.time()), ex=3600)
+    # Append signals to history (keep last 50)
+    raw = await redis_store.get(f"session:signals:{session_id}")
+    history: list[dict] = []
+    if raw:
+        try:
+            history = json.loads(raw)
+        except Exception:
+            history = []
+    history.extend(signals)
+    history = history[-50:]
+    await redis_store.set(f"session:signals:{session_id}", json.dumps(history), ex=3600)
+    return int(new_score)
+
+
+def get_session_stage(score: float) -> str:
+    """Map score to stage: real / monitor / challenge / shadow."""
+    if score >= 75:
+        return "shadow"
+    if score >= 50:
+        return "challenge"
+    if score >= 25:
+        return "monitor"
+    return "real"
+
+
+async def mark_page_load(session_id: str, path: str):
+    """Track that this session loaded a real page (not just API calls)."""
+    page_paths = ("/", "/bank", "/admin")
+    # Also consider static assets and any non-API path
+    if path in page_paths or not path.startswith("/api/"):
+        await redis_store.set(f"page_loaded:{session_id}", "1", ex=300)
+
+
+# ---------------------------------------------------------------------------
+# Session ID
+# ---------------------------------------------------------------------------
 
 def get_session_id(request: Request) -> str:
     header_sid = request.headers.get("x-session-id")
@@ -485,38 +702,110 @@ def get_session_id(request: Request) -> str:
 async def sentinel_middleware(request: Request, call_next):
     path = request.url.path
 
-    # Only score proxied /api/* paths, skip dashboard and non-API
-    if not path.startswith(PROXY_PREFIX) or path.startswith("/api/dashboard"):
+    # Dashboard & page beacon — pass through (no detection)
+    if path.startswith("/api/dashboard") or path == "/api/page-beacon":
         return await call_next(request)
 
-    # Read body once so we can inspect it without consuming the stream
-    body_bytes = await request.body()
+    # Non-API paths — track page load, pass through
+    if not path.startswith(PROXY_PREFIX):
+        session_id = get_session_id(request)
+        await mark_page_load(session_id, path)
+        return await call_next(request)
 
+    # --- API paths: run detection ---
+    body_bytes = await request.body()
     session_id = get_session_id(request)
 
-    # Check if already marked as shadow
-    marked_key = f"shadow:marked:{session_id}"
-    already_marked = await redis_store.get(marked_key)
-    is_shadow = already_marked is not None
+    # Run all detectors
+    # Definitive
+    d_honeytoken = detect_honeytokens(request, body_bytes)
+    d_attack_hdr = detect_attack_header(request)
+    d_seq_scrape = await detect_sequential_scraping(session_id, path)
+    d_api_no_page = await detect_api_without_page(session_id)
+    d_form_honeypot = detect_form_honeypot(body_bytes)
 
-    threat_score = 0
-    signals: list[dict] = []
+    definitive_results = [d_honeytoken, d_attack_hdr, d_seq_scrape, d_api_no_page, d_form_honeypot]
+    definitive_total = 0
+    definitive_signals: list[dict] = []
+    for pts, sig in definitive_results:
+        if sig:
+            definitive_total += pts
+            definitive_signals.append(sig)
 
-    if not is_shadow:
-        threat_score, signals = await score_request(request, body_bytes)
-        if threat_score >= 3:
-            is_shadow = True
-            await redis_store.set(marked_key, "1", ex=3600)
-            print(f"[Sentinel] Session {session_id[:12]} marked as SHADOW (score={threat_score})")
+    # Active
+    a_bot_ua = detect_bot_ua(request)
+    a_rate = await detect_rate_limit(session_id)
+    a_injection = detect_injection(request, body_bytes)
+
+    active_results = [a_bot_ua, a_rate, a_injection]
+    active_total = 0
+    active_signals: list[dict] = []
+    for pts, sig in active_results:
+        if sig:
+            active_total += pts
+            active_signals.append(sig)
+
+    # Passive
+    passive_results = detect_passive_signals(request)
+    passive_total = sum(pts for pts, _ in passive_results)
+    passive_signals = [sig for _, sig in passive_results]
+
+    # Human behavior verification (negative points)
+    h_human = detect_human_signals(body_bytes)
+    human_reduction = 0
+    human_signals: list[dict] = []
+    if h_human[1]:
+        human_reduction = h_human[0]  # negative value
+        human_signals.append(h_human[1])
+
+    # Scoring rule: passive only counts if active/definitive present, capped at 15
+    has_active_or_definitive = (active_total + definitive_total) > 0
+    effective_passive = min(passive_total, 15) if has_active_or_definitive else 0
+    total_new = effective_passive + active_total + definitive_total + human_reduction  # human_reduction is negative
+
+    # Collect all triggered signals
+    all_signals: list[dict] = []
+    all_signals.extend(definitive_signals)
+    all_signals.extend(active_signals)
+    if has_active_or_definitive:
+        all_signals.extend(passive_signals)
+    all_signals.extend(human_signals)
+
+    # Add to session score (accumulates with decay). Allow negative totals to reduce score.
+    if total_new != 0:
+        new_score = await add_to_score(session_id, total_new, all_signals)
+    else:
+        new_score = int(await get_session_score(session_id))
+    stage = get_session_stage(new_score)
+    is_shadow = stage == "shadow"
+
+    # Debug: log every API request's detection result
+    ua_short = (request.headers.get("user-agent", ""))[:40]
+    sig_types = [s["type"] for s in all_signals] if all_signals else []
+    print(f"[Sentinel] {request.method} {path} | sid={session_id[:12]} | score={new_score} stage={stage} | new_pts={total_new} sigs={sig_types} | ua={ua_short}")
 
     # Attach to request state
     request.state.is_shadow = is_shadow
     request.state.session_id = session_id
-    request.state.threat_score = threat_score
-    request.state.signals = signals
+    request.state.threat_score = new_score
+    request.state.stage = stage
+    request.state.signals = all_signals
+
+    # Store API call for dashboard (long TTL, separate from detection key)
+    dash_key = f"session:dash_calls:{session_id}"
+    try:
+        raw_dash = await redis_store.get(dash_key)
+        dash_calls: list = json.loads(raw_dash) if raw_dash else []
+    except Exception:
+        dash_calls = []
+    now_iso = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    dash_calls.append({"path": path, "time": now_iso})
+    dash_calls = dash_calls[-50:]
+    await redis_store.set(dash_key, json.dumps(dash_calls), ex=3600)
 
     # Counters
     counters["total"] += 1
+    counters["by_stage"][stage] = counters["by_stage"].get(stage, 0) + 1
     if is_shadow:
         counters["shadow"] += 1
     else:
@@ -531,8 +820,9 @@ async def sentinel_middleware(request: Request, call_next):
         "method": request.method,
         "path": path,
         "is_shadow": is_shadow,
-        "threat_score": threat_score,
-        "signals": signals,
+        "stage": stage,
+        "threat_score": new_score,
+        "signals": all_signals,
         "user_agent": (request.headers.get("user-agent", ""))[:60],
     }
     add_log(log_entry)
@@ -545,6 +835,7 @@ async def sentinel_middleware(request: Request, call_next):
             "legit_requests": counters["legit"],
             "shadow_requests": counters["shadow"],
             "attacks_diverted": counters["shadow"],
+            "by_stage": counters["by_stage"],
         })
     except Exception:
         pass
@@ -660,6 +951,8 @@ async def dashboard_stats():
         "legit_requests": counters["legit"],
         "shadow_requests": counters["shadow"],
         "attacks_diverted": counters["shadow"],
+        "challenge_requests": counters["by_stage"].get("challenge", 0),
+        "by_stage": counters["by_stage"],
     })
 
 
@@ -674,11 +967,13 @@ async def dashboard_shadow_sessions():
     try:
         keys = await redis_store.keys("shadow:profile:*")
         for key in keys:
-            raw = await redis_store.get(key)
+            # keys() returns bytes; decode to string for dict lookup
+            str_key = key.decode() if isinstance(key, bytes) else key
+            raw = await redis_store.get(str_key)
             if not raw:
                 continue
             data = json.loads(raw)
-            sid = key.decode().replace("shadow:profile:", "") if isinstance(key, bytes) else key.replace("shadow:profile:", "")
+            sid = str_key.replace("shadow:profile:", "")
             sessions.append({
                 "session_id": sid,
                 "name": data.get("profile", {}).get("name", "Unknown"),
@@ -699,6 +994,67 @@ async def dashboard_compare(session_id: str):
         "real": real_data,
         "shadow": shadow,
     })
+
+
+@app.get("/api/dashboard/session-detail/{session_id}")
+async def dashboard_session_detail(session_id: str):
+    """Return detailed session info: score, stage, signals, page load, api calls."""
+    score = await get_session_score(session_id)
+    stage = get_session_stage(score)
+    # Signal history
+    raw_signals = await redis_store.get(f"session:signals:{session_id}")
+    signals: list[dict] = []
+    if raw_signals:
+        try:
+            signals = json.loads(raw_signals)
+        except Exception:
+            pass
+    # Page loaded?
+    page_loaded = (await redis_store.get(f"page_loaded:{session_id}")) is not None
+    # API call history (from dashboard storage, not detection key)
+    raw_calls = await redis_store.get(f"session:dash_calls:{session_id}")
+    api_calls: list = []
+    if raw_calls:
+        try:
+            api_calls = json.loads(raw_calls)
+        except Exception:
+            pass
+    return JSONResponse({
+        "session_id": session_id,
+        "score": round(score, 1),
+        "stage": stage,
+        "signals": signals,
+        "page_loaded": page_loaded,
+        "api_calls": api_calls,
+    })
+
+
+@app.post("/api/page-beacon")
+async def page_beacon(request: Request):
+    """Frontend calls this on page load so the proxy knows a browser loaded the page."""
+    session_id = get_session_id(request)
+    await redis_store.set(f"page_loaded:{session_id}", "1", ex=300)
+    return JSONResponse({"status": "ok"})
+
+
+@app.post("/api/dashboard/reset")
+async def dashboard_reset():
+    """Reset all counters, logs, and session data."""
+    counters["total"] = 0
+    counters["legit"] = 0
+    counters["shadow"] = 0
+    counters["by_stage"] = {"real": 0, "monitor": 0, "challenge": 0, "shadow": 0}
+    request_logs.clear()
+    # Clear Redis keys
+    for prefix in ("session:*", "shadow:*", "page_loaded:*", "rate:*"):
+        try:
+            keys = await redis_store.keys(prefix)
+            for key in keys:
+                k = key.decode() if isinstance(key, bytes) else key
+                await redis_store.delete(k)
+        except Exception:
+            pass
+    return JSONResponse({"status": "ok", "message": "All counters and session data reset"})
 
 
 # ---------------------------------------------------------------------------
@@ -756,6 +1112,7 @@ async def connect(sid, environ):
         "legit_requests": counters["legit"],
         "shadow_requests": counters["shadow"],
         "attacks_diverted": counters["shadow"],
+        "by_stage": counters["by_stage"],
     }, to=sid)
     await sio.emit("initial_logs", request_logs[:20], to=sid)
 

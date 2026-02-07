@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { LogOut, CreditCard, ArrowUpRight, ArrowDownLeft, Send } from 'lucide-react'
+import { LogOut, CreditCard, ArrowUpRight, ArrowDownLeft, Send, Loader2 } from 'lucide-react'
 
 interface Profile {
   user_id: string
@@ -47,6 +47,7 @@ export function BankDashboard() {
   const [accounts, setAccounts] = useState<Account[]>([])
   const [transferMsg, setTransferMsg] = useState('')
   const [transferLoading, setTransferLoading] = useState(false)
+  const [pageLoading, setPageLoading] = useState(true)
 
   useEffect(() => {
     const token = localStorage.getItem('bank_token')
@@ -54,25 +55,41 @@ export function BankDashboard() {
       navigate('/')
       return
     }
+    // Set fingerprint cookie and send page beacon
+    if (!document.cookie.includes('_fp=')) {
+      const fp = Math.random().toString(36).slice(2) + Date.now().toString(36)
+      document.cookie = `_fp=${fp}; path=/; SameSite=Lax; max-age=86400`
+    }
+    fetch('/api/page-beacon', { method: 'POST', credentials: 'include' }).catch(() => {})
     fetchData()
   }, [navigate])
 
   async function fetchData() {
     try {
+      const opts = { credentials: 'include' as RequestCredentials }
       const [profileRes, balanceRes, txnRes, accountsRes, cardsRes] = await Promise.all([
-        fetch('/api/bank/profile'),
-        fetch('/api/bank/balance'),
-        fetch('/api/bank/transactions'),
-        fetch('/api/bank/accounts'),
-        fetch('/api/bank/cards'),
+        fetch('/api/bank/profile', opts),
+        fetch('/api/bank/balance', opts),
+        fetch('/api/bank/transactions', opts),
+        fetch('/api/bank/accounts', opts),
+        fetch('/api/bank/cards', opts),
       ])
-      setProfile(await profileRes.json())
-      setBalance(await balanceRes.json())
-      setTransactions(await txnRes.json())
-      setAccounts(await accountsRes.json())
-      setCards(await cardsRes.json())
+      const [profileData, balanceData, txnData, accountsData, cardsData] = await Promise.all([
+        profileRes.json(),
+        balanceRes.json(),
+        txnRes.json(),
+        accountsRes.json(),
+        cardsRes.json(),
+      ])
+      setProfile(profileData)
+      setBalance(balanceData)
+      setTransactions(txnData)
+      setAccounts(accountsData)
+      setCards(cardsData)
     } catch (err) {
       console.error('Failed to fetch bank data:', err)
+    } finally {
+      setPageLoading(false)
     }
   }
 
@@ -93,6 +110,7 @@ export function BankDashboard() {
       const res = await fetch('/api/bank/transfer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           to_account: formData.get('to_account'),
           amount: Number(formData.get('amount')),
@@ -103,9 +121,10 @@ export function BankDashboard() {
       setTransferMsg(data.message)
       form.reset()
       // Re-fetch balance and transactions
+      const opts = { credentials: 'include' as RequestCredentials }
       const [balRes, txnRes] = await Promise.all([
-        fetch('/api/bank/balance'),
-        fetch('/api/bank/transactions'),
+        fetch('/api/bank/balance', opts),
+        fetch('/api/bank/transactions', opts),
       ])
       setBalance(await balRes.json())
       setTransactions(await txnRes.json())
@@ -126,6 +145,17 @@ export function BankDashboard() {
 
   const displayName = profile?.name || storedUser?.name || 'Customer'
   const savingsAccount = accounts.find(a => a.type === 'savings')
+
+  if (pageLoading) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center">
+        <div className="text-center">
+          <Loader2 className="w-10 h-10 text-blue-600 animate-spin mx-auto mb-4" />
+          <p className="text-gray-500 text-sm">Loading your account...</p>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="min-h-screen bg-gray-50">

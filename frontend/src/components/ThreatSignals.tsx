@@ -1,22 +1,43 @@
-import { Fingerprint, Globe, Zap, AlertTriangle, Cookie, Code } from 'lucide-react'
+import {
+  Fingerprint, Globe, Zap, AlertTriangle, Cookie, Code,
+  Layers, FileWarning, KeyRound, Link, FileText, Terminal,
+} from 'lucide-react'
 import { useDashboardStore } from '../stores/dashboardStore'
 
 const signalIcons: Record<string, typeof Fingerprint> = {
-  honeypot: Fingerprint,
-  'bot-ua': Globe,
-  'attack-mode': Zap,
-  'rate-limit': AlertTriangle,
-  'no-cookies': Cookie,
+  honeytoken: Fingerprint,
+  attack_header: Zap,
+  bot_ua: Globe,
+  rate_limit: AlertTriangle,
   injection: Code,
+  sequential_scraping: Layers,
+  api_without_page: FileWarning,
+  no_cookies: Cookie,
+  no_fp_cookie: KeyRound,
+  no_referer: Link,
+  no_content_type_post: FileText,
+  dev_tool_ua: Terminal,
 }
 
 const signalColors: Record<string, string> = {
-  honeypot: '#ff3366',
-  'bot-ua': '#ffaa00',
-  'attack-mode': '#ff3366',
-  'rate-limit': '#ffaa00',
-  'no-cookies': '#5b6ef1',
+  honeytoken: '#ff3366',
+  attack_header: '#ff3366',
+  bot_ua: '#ffaa00',
+  rate_limit: '#ffaa00',
   injection: '#ff3366',
+  sequential_scraping: '#ffaa00',
+  api_without_page: '#ffaa00',
+  no_cookies: '#5b6ef1',
+  no_fp_cookie: '#5b6ef1',
+  no_referer: '#5b6ef1',
+  no_content_type_post: '#5b6ef1',
+  dev_tool_ua: '#5b6ef1',
+}
+
+const tierStyles: Record<string, string> = {
+  definitive: 'bg-[#ff3366]/20 text-[#ff3366]',
+  active: 'bg-[#ffaa00]/20 text-[#ffaa00]',
+  passive: 'bg-[#5b6ef1]/10 text-[#5b6ef1]',
 }
 
 function timeAgo(ts: string) {
@@ -36,7 +57,10 @@ export function ThreatSignals() {
   const logs = useDashboardStore((s) => s.logs)
 
   const signals = logs
-    .filter((l) => l.is_shadow && l.signals.length > 0)
+    .filter((l) => {
+      const stage = l.stage || (l.is_shadow ? 'shadow' : 'real')
+      return stage !== 'real' && l.signals.length > 0
+    })
     .flatMap((l) =>
       l.signals.map((sig) => ({
         ...sig,
@@ -58,6 +82,7 @@ export function ThreatSignals() {
           signals.map((sig) => {
             const Icon = signalIcons[sig.type] || AlertTriangle
             const color = signalColors[sig.type] || '#ffaa00'
+            const tier = sig.tier || 'passive'
             return (
               <div key={sig.id} className="px-5 py-3 flex items-start gap-3 animate-fade-in-up">
                 <Icon className="w-4 h-4 flex-shrink-0 mt-0.5" style={{ color }} />
@@ -65,6 +90,9 @@ export function ThreatSignals() {
                   <div className="flex items-center gap-2">
                     <span className="text-[10px] font-mono font-bold uppercase" style={{ color }}>
                       {sig.type}
+                    </span>
+                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase ${tierStyles[tier] || tierStyles.passive}`}>
+                      {tier}
                     </span>
                     <span className="text-[10px] text-white/20">{timeAgo(sig.timestamp)}</span>
                   </div>

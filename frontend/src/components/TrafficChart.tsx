@@ -1,6 +1,13 @@
 import { useMemo } from 'react'
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts'
+import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from 'recharts'
 import { useDashboardStore } from '../stores/dashboardStore'
+
+interface StageBucket {
+  real: number
+  monitor: number
+  challenge: number
+  shadow: number
+}
 
 export function TrafficChart() {
   const logs = useDashboardStore((s) => s.logs)
@@ -8,7 +15,7 @@ export function TrafficChart() {
   const chartData = useMemo(() => {
     if (logs.length === 0) return []
 
-    const buckets = new Map<string, { legit: number; shadow: number }>()
+    const buckets = new Map<string, StageBucket>()
 
     logs.forEach((log) => {
       try {
@@ -16,19 +23,17 @@ export function TrafficChart() {
         const seconds = Math.floor(d.getTime() / 10000) * 10
         const key = new Date(seconds * 1000).toLocaleTimeString('en-US', {
           hour12: false,
+          hour: '2-digit',
           minute: '2-digit',
           second: '2-digit',
         })
 
         if (!buckets.has(key)) {
-          buckets.set(key, { legit: 0, shadow: 0 })
+          buckets.set(key, { real: 0, monitor: 0, challenge: 0, shadow: 0 })
         }
         const bucket = buckets.get(key)!
-        if (log.is_shadow) {
-          bucket.shadow++
-        } else {
-          bucket.legit++
-        }
+        const stage = log.stage || (log.is_shadow ? 'shadow' : 'real')
+        bucket[stage]++
       } catch {
         // skip malformed timestamps
       }
@@ -50,7 +55,7 @@ export function TrafficChart() {
           </div>
         ) : (
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartData} barGap={2}>
+            <AreaChart data={chartData}>
               <CartesianGrid strokeDasharray="3 3" stroke="#ffffff08" />
               <XAxis dataKey="time" tick={{ fill: '#ffffff40', fontSize: 10 }} axisLine={{ stroke: '#ffffff10' }} />
               <YAxis tick={{ fill: '#ffffff40', fontSize: 10 }} axisLine={{ stroke: '#ffffff10' }} allowDecimals={false} />
@@ -63,9 +68,16 @@ export function TrafficChart() {
                   fontSize: 12,
                 }}
               />
-              <Bar dataKey="legit" fill="#00ff88" radius={[3, 3, 0, 0]} name="Legitimate" />
-              <Bar dataKey="shadow" fill="#ff3366" radius={[3, 3, 0, 0]} name="Shadow" />
-            </BarChart>
+              <Legend
+                iconType="circle"
+                iconSize={8}
+                wrapperStyle={{ fontSize: 10, color: '#ffffff80' }}
+              />
+              <Area type="monotone" dataKey="real" stackId="1" stroke="#00ff88" fill="#00ff88" fillOpacity={0.3} name="Real" />
+              <Area type="monotone" dataKey="monitor" stackId="1" stroke="#5b6ef1" fill="#5b6ef1" fillOpacity={0.3} name="Monitor" />
+              <Area type="monotone" dataKey="challenge" stackId="1" stroke="#ffaa00" fill="#ffaa00" fillOpacity={0.3} name="Challenge" />
+              <Area type="monotone" dataKey="shadow" stackId="1" stroke="#ff3366" fill="#ff3366" fillOpacity={0.3} name="Shadow" />
+            </AreaChart>
           </ResponsiveContainer>
         )}
       </div>

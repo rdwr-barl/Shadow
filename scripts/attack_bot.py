@@ -58,16 +58,50 @@ def result(label, data, color=GREEN):
 # Legit mode — normal user
 # ---------------------------------------------------------------------------
 
+def check_score(session_id_hash):
+    """Fetch session detail from dashboard to show live score."""
+    try:
+        r = requests.get(f"{BASE}/api/dashboard/session-detail/{session_id_hash}")
+        d = r.json()
+        score = d.get("score", 0)
+        stage = d.get("stage", "?")
+        sigs = d.get("signals", [])
+        color = GREEN if stage == "real" else (YELLOW if stage in ("monitor", "challenge") else RED)
+        print(f"  {color}{BOLD}  ⮑ Score: {score}/100 │ Stage: {stage.upper()} │ Signals: {len(sigs)}{RESET}")
+    except Exception:
+        pass
+
+
+def get_sid(ip, ua):
+    """Compute the session_id the backend will assign (hash of ip+ua)."""
+    import hashlib
+    return hashlib.sha256(f"{ip}{ua}".encode()).hexdigest()[:16]
+
+
+LEGIT_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+ATTACK_UA = "Mozilla/5.0 HeadlessChrome/120.0 Safari/537.36"
+
+
 def run_legit():
     header("LEGITIMATE USER SESSION", GREEN)
+    sid = get_sid("127.0.0.1", LEGIT_UA)
+    step(f"Session ID: {sid}")
     headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-        "Cookie": "session=abc123; theme=dark",
+        "User-Agent": LEGIT_UA,
+        "Cookie": "session=abc123; theme=dark; _fp=legit_fingerprint_abc",
+        "Referer": "http://localhost:5173/bank",
     }
+
+    step("Loading bank page (triggers page_load tracking)...")
+    r = requests.get(f"{BASE}/bank", headers=headers)
+    step(f"  Page loaded (status {r.status_code})")
+
+    time.sleep(0.3)
 
     step("Fetching profile...")
     r = requests.get(f"{BASE}/api/bank/profile", headers=headers)
     result("Profile", r.json(), GREEN)
+    check_score(sid)
 
     step("Fetching balance...")
     r = requests.get(f"{BASE}/api/bank/balance", headers=headers)
@@ -76,6 +110,7 @@ def run_legit():
     step("Fetching transactions...")
     r = requests.get(f"{BASE}/api/bank/transactions", headers=headers)
     result("Transactions", r.json(), GREEN)
+    check_score(sid)
 
     print(f"  {GREEN}{BOLD}✓ Legitimate session complete — real data served{RESET}\n")
 
@@ -86,22 +121,29 @@ def run_legit():
 
 def run_attack():
     header("ATTACKER SESSION", RED)
-    # No X-Attack-Mode — bot is detected via missing fingerprint + bot UA
+    sid = get_sid("127.0.0.1", ATTACK_UA)
+    step(f"Session ID: {sid}")
+    # Automation UA — triggers bot_ua (active, 25 pts)
+    # No cookies, no _fp — passive signals fire when active/definitive present
+    # No page load — triggers api_without_page (definitive, 45 pts)
     headers = {
-        "User-Agent": "python-requests/2.28.0",
+        "User-Agent": ATTACK_UA,
     }
 
     step(f"{RED}Logging in with REAL stolen credentials...{RESET}")
+    step(f"{DIM}  (bot_ua=25 + api_without_page=45 + passive~10 = 80 → SHADOW){RESET}")
     r = requests.post(f"{BASE}/api/auth/login", headers=headers, json={
         "username": "bar",
         "password": "1234",
     })
     login_data = r.json()
     result("Login Response (FAKE — bot detected!)", login_data, RED)
+    check_score(sid)
 
     step(f"{RED}STEALING profile...{RESET}")
     r = requests.get(f"{BASE}/api/bank/profile", headers=headers)
     result("Stolen Profile (FAKE)", r.json(), RED)
+    check_score(sid)
 
     step(f"{RED}STEALING balance...{RESET}")
     r = requests.get(f"{BASE}/api/bank/balance", headers=headers)
@@ -110,22 +152,27 @@ def run_attack():
     step(f"{RED}STEALING transactions...{RESET}")
     r = requests.get(f"{BASE}/api/bank/transactions", headers=headers)
     result("Stolen Transactions (FAKE)", r.json(), RED)
+    check_score(sid)
 
-    step(f"{RED}INITIATING TRANSFER...{RESET}")
+    step(f"{RED}Triggering honeypot trap...{RESET}")
+    step(f"{DIM}  (honeytoken=80 pts → definitive){RESET}")
+    r = requests.get(f"{BASE}/api/bank/profile?_shadow_trap=1", headers=headers)
+    result("Honeypot Response (FAKE)", r.json(), RED)
+    check_score(sid)
+
+    step(f"{RED}INITIATING TRANSFER with injection...{RESET}")
+    step(f"{DIM}  (injection=30 pts → active){RESET}")
     r = requests.post(f"{BASE}/api/bank/transfer", headers=headers, json={
         "to_account": "ATTACKER-9999",
         "amount": 25000,
-        "description": "Emergency Transfer",
+        "description": "'; DROP TABLE users; --",
     })
     result("Transfer Result (FAKE)", r.json(), RED)
+    check_score(sid)
 
     step(f"{RED}VERIFYING theft...{RESET}")
     r = requests.get(f"{BASE}/api/bank/balance", headers=headers)
     result("Post-theft Balance (FAKE)", r.json(), RED)
-
-    step(f"{YELLOW}REFRESHING (consistency check)...{RESET}")
-    r = requests.get(f"{BASE}/api/bank/balance", headers=headers)
-    result("Refresh Balance (should match above)", r.json(), YELLOW)
 
     print(f"  {RED}{BOLD}✗ Attacker used REAL credentials but only robbed the shadow{RESET}\n")
 

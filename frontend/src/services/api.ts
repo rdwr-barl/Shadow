@@ -1,4 +1,4 @@
-import type { Stats, LogEntry, ShadowSession } from '../stores/dashboardStore'
+import type { Stats, LogEntry, ShadowSession, SessionDetail } from '../stores/dashboardStore'
 
 const BASE = ''
 
@@ -20,4 +20,13 @@ export async function getShadowSessions(): Promise<ShadowSession[]> {
 export async function getCompare(sessionId: string): Promise<{ real: Record<string, unknown>; shadow: Record<string, unknown> }> {
   const res = await fetch(`${BASE}/api/dashboard/compare/${sessionId}`)
   return res.json()
+}
+
+export async function getSessionDetail(sessionId: string): Promise<SessionDetail> {
+  const res = await fetch(`${BASE}/api/dashboard/session-detail/${sessionId}`)
+  return res.json()
+}
+
+export async function resetDashboard(): Promise<void> {
+  await fetch(`${BASE}/api/dashboard/reset`, { method: 'POST' })
 }
